@@ -8,7 +8,6 @@
 #include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <propsys.h>
-#include <wrl/client.h>
 
 #ifdef GetCurrentTime
 #undef GetCurrentTime
@@ -895,27 +894,27 @@ std::vector<OutputDeviceEntry> EnumerateOutputDevices() {
     const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(coHr) && coHr != RPC_E_CHANGED_MODE) return entries;
     {
-        using Microsoft::WRL::ComPtr;
-        ComPtr<IMMDeviceEnumerator> enumerator;
+        winrt::com_ptr<IMMDeviceEnumerator> enumerator;
         if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
-                                       IID_PPV_ARGS(&enumerator))) && enumerator) {
-            ComPtr<IMMDeviceCollection> collection;
+                                       __uuidof(IMMDeviceEnumerator), enumerator.put_void())) &&
+            enumerator) {
+            winrt::com_ptr<IMMDeviceCollection> collection;
             if (SUCCEEDED(enumerator->EnumAudioEndpoints(
-                    eRender, DEVICE_STATE_ACTIVE, &collection)) && collection) {
+                    eRender, DEVICE_STATE_ACTIVE, collection.put())) && collection) {
                 UINT count{};
                 if (SUCCEEDED(collection->GetCount(&count))) {
                     std::vector<OutputDeviceEntry> devices;
                     devices.reserve(count);
                     for (UINT index = 0; index < count; ++index) {
-                        ComPtr<IMMDevice> device;
-                        if (FAILED(collection->Item(index, &device)) || !device) continue;
+                        winrt::com_ptr<IMMDevice> device;
+                        if (FAILED(collection->Item(index, device.put())) || !device) continue;
                         LPWSTR rawId{};
                         if (FAILED(device->GetId(&rawId)) || !rawId) continue;
                         std::wstring id(rawId);
                         CoTaskMemFree(rawId);
                         std::wstring label = id;
-                        ComPtr<IPropertyStore> store;
-                        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &store)) && store) {
+                        winrt::com_ptr<IPropertyStore> store;
+                        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, store.put())) && store) {
                             PROPVARIANT value{};
                             PropVariantInit(&value);
                             if (SUCCEEDED(store->GetValue(PKEY_Device_FriendlyName, &value)) &&
