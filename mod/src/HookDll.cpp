@@ -3759,6 +3759,7 @@ DWORD WINAPI PipeClientLoop(void*) {
         // threads; drop anything older than the latest generation seen on this
         // connection.
         std::uint64_t lastStatusGeneration = 0;
+        std::uint64_t lastPreferredEndpointGeneration = 0;
 
         Message incoming{};
         while (g_ipcConnected.load()) {
@@ -3800,6 +3801,18 @@ DWORD WINAPI PipeClientLoop(void*) {
                     std::to_wstring(static_cast<unsigned>(incoming.state)) +
                     L" hardwareBufferMs=" + std::to_wstring(hardwareBufferMs) +
                     L" allowResampling=" + std::to_wstring(incoming.allowResampling));
+            } else if (incoming.type == MessageType::PreferredEndpointChanged) {
+                if (FAILED(incoming.hresult) ||
+                    incoming.generation < lastPreferredEndpointGeneration) {
+                    continue;
+                }
+                const std::size_t length = wcsnlen(incoming.endpointId, kEndpointIdChars);
+                if (length >= kEndpointIdChars) continue;
+                lastPreferredEndpointGeneration = incoming.generation;
+                const std::wstring endpoint(incoming.endpointId, length);
+                g_audioCoreRuntime.SetPreferredEndpoint(endpoint.c_str());
+                Log(L"preferred output endpoint set id=" +
+                    (endpoint.empty() ? std::wstring(L"<default>") : endpoint));
             } else if (incoming.type == MessageType::TransportIntent) {
                 if (wcscmp(incoming.detail, L"play_pause") == 0) {
                     g_audioCoreRuntime.OnTransportPlayPause(incoming.generation);

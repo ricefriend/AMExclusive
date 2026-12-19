@@ -173,6 +173,7 @@ Write-ProgressMilestone 32 'stop_runtime'
 $preservedMode = $null
 $preservedPeriod100ns = $null
 $preservedAllowResampling = $null
+$preservedPreferredEndpoint = $null
 $preservedOverrides = @{}
 foreach ($existingIni in @(
     (Join-Path $install 'am-exclusive.ini')
@@ -187,6 +188,9 @@ foreach ($existingIni in @(
         }
         if ($line -match '^\s*allow_resampling\s*=\s*([01])\s*$') {
             $preservedAllowResampling = [int]$Matches[1]
+        }
+        if ($line -match '^\s*preferred_endpoint\s*=\s*(.*?)\s*$') {
+            $preservedPreferredEndpoint = $Matches[1]
         }
         if ($line -match '^\s*period_100ns\s*=\s*(\d+)\s*$') {
             [uint64]$candidatePeriod = 0
@@ -251,6 +255,16 @@ if ($preservedOverrides.Count) {
     foreach ($key in $preservedOverrides.Keys) {
         $iniText = [regex]::Replace($iniText, "(?m)^$key=[^\r\n]*", "$key=$($preservedOverrides[$key])")
     }
+    [IO.File]::WriteAllText($iniPath, $iniText, [Text.UTF8Encoding]::new($false))
+}
+if ($null -ne $preservedPreferredEndpoint) {
+    $iniPath = Join-Path $install 'am-exclusive.ini'
+    $iniText = [IO.File]::ReadAllText($iniPath)
+    $replacementLine = "preferred_endpoint=$preservedPreferredEndpoint"
+    $iniText = [regex]::Replace(
+        $iniText,
+        '(?m)^\s*preferred_endpoint\s*=[^\r\n]*',
+        [Text.RegularExpressions.MatchEvaluator]{ param($m) $replacementLine })
     [IO.File]::WriteAllText($iniPath, $iniText, [Text.UTF8Encoding]::new($false))
 }
 # Only this file is intentionally transformed to preserve the user's settings.

@@ -47,6 +47,8 @@ enum class MessageType : std::uint16_t {
     SetOutputOverride16 = 12,
     SetOutputOverride24 = 13,
     OutputOverrideResult = 14,
+    SetPreferredEndpoint = 15,
+    PreferredEndpointChanged = 16,
 };
 
 enum class RuntimeState : std::uint16_t {

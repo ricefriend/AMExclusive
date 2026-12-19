@@ -5,6 +5,10 @@
 #include "UiPlaybackState.h"
 
 #include <windows.h>
+#include <mmdeviceapi.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <propsys.h>
+#include <wrl/client.h>
 
 #ifdef GetCurrentTime
 #undef GetCurrentTime
@@ -35,6 +39,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <unordered_set>
 #include <vector>
@@ -69,6 +74,13 @@ struct OverrideAck {
     std::uint32_t rate{};
 };
 std::array<OverrideAck, 2> g_overrideAcks{}; // guarded by g_statusMutex
+std::wstring g_preferredEndpoint;           // guarded by g_statusMutex
+std::uint64_t g_preferredEndpointGeneration{}; // guarded by g_statusMutex
+GUID g_preferredEndpointRequestId{};        // guarded by g_statusMutex
+HRESULT g_preferredEndpointAck{S_OK};       // guarded by g_statusMutex
+ULONGLONG g_preferredEndpointDeadlineTick{}; // guarded by g_statusMutex
+bool g_preferredEndpointSaving{};           // guarded by g_statusMutex
+std::atomic<bool> g_suppressEndpointCombo{};
 std::atomic<bool> g_connected{};
 std::atomic<bool> g_suppressToggle{};
 std::atomic<int> g_programmaticToggleValue{-1};
@@ -103,9 +115,18 @@ thread_local std::uint64_t g_lastTrackRowPressEpoch{};
 thread_local ULONGLONG g_lastTrackRowPressTick{};
 HWINEVENTHOOK g_windowLifecycleHook{};
 winrt::weak_ref<Controls::ToggleSwitch> g_toggle;
+winrt::weak_ref<Controls::ComboBox> g_outputDeviceCombo;
+winrt::weak_ref<Controls::TextBlock> g_outputDeviceStatus;
 winrt::weak_ref<Controls::TextBox> g_hardwareBufferBox;
 winrt::weak_ref<Controls::ToggleSwitch> g_resamplingToggle;
 winrt::weak_ref<Controls::Border> g_outputFormatCard;
+
+struct OutputDeviceEntry final {
+    std::wstring id;
+    std::wstring label;
+};
+thread_local std::vector<OutputDeviceEntry> g_outputDeviceItems;
+thread_local std::wstring g_displayedOutputDeviceId;
 Microsoft::UI::Dispatching::DispatcherQueue g_dispatcher{nullptr};
 Microsoft::UI::Dispatching::DispatcherQueueTimer g_statusRefreshTimer{nullptr};
 WindowObserverRef g_settingsWindow;
@@ -851,6 +872,175 @@ void RefreshOutputOverrides() {
         if (auto editor = weak.lock()) editor->Refresh();
 }
 
+std::wstring OutputDeviceStatusText(HRESULT hr) {
+    if (hr == S_OK) {
+        return Localized(L"已保存，下次打开歌曲时生效。", L"Saved. Applies when the next song opens.");
+    }
+    if (hr == E_INVALIDARG) {
+        return Localized(L"设备标识无效，请重新选择。", L"Invalid device ID. Please choose again.");
+    }
+    if (hr == HRESULT_FROM_WIN32(ERROR_WRITE_FAULT)) {
+        return Localized(L"保存失败，无法写入设置。", L"Could not write the settings file.");
+    }
+    if (hr == E_PENDING) {
+        return Localized(L"未收到保存确认，请重试。", L"Save not confirmed. Please try again.");
+    }
+    return Localized(L"无法切换所选输出设备，请确认设备可用。",
+                     L"Could not select the output device. Verify it is available.");
+}
+
+std::vector<OutputDeviceEntry> EnumerateOutputDevices() {
+    std::vector<OutputDeviceEntry> entries;
+    entries.push_back({L"", Localized(L"跟随系统默认", L"System default")});
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(coHr) && coHr != RPC_E_CHANGED_MODE) return entries;
+    {
+        using Microsoft::WRL::ComPtr;
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(&enumerator))) && enumerator) {
+            ComPtr<IMMDeviceCollection> collection;
+            if (SUCCEEDED(enumerator->EnumAudioEndpoints(
+                    eRender, DEVICE_STATE_ACTIVE, &collection)) && collection) {
+                UINT count{};
+                if (SUCCEEDED(collection->GetCount(&count))) {
+                    std::vector<OutputDeviceEntry> devices;
+                    devices.reserve(count);
+                    for (UINT index = 0; index < count; ++index) {
+                        ComPtr<IMMDevice> device;
+                        if (FAILED(collection->Item(index, &device)) || !device) continue;
+                        LPWSTR rawId{};
+                        if (FAILED(device->GetId(&rawId)) || !rawId) continue;
+                        std::wstring id(rawId);
+                        CoTaskMemFree(rawId);
+                        std::wstring label = id;
+                        ComPtr<IPropertyStore> store;
+                        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &store)) && store) {
+                            PROPVARIANT value{};
+                            PropVariantInit(&value);
+                            if (SUCCEEDED(store->GetValue(PKEY_Device_FriendlyName, &value)) &&
+                                value.vt == VT_LPWSTR && value.pwszVal && value.pwszVal[0]) {
+                                label = value.pwszVal;
+                            }
+                            PropVariantClear(&value);
+                        }
+                        if (!id.empty() && id.size() < kEndpointIdChars) {
+                            devices.push_back({std::move(id), std::move(label)});
+                        }
+                    }
+                    std::sort(devices.begin(), devices.end(),
+                        [](const OutputDeviceEntry& a, const OutputDeviceEntry& b) {
+                            return _wcsicmp(a.label.c_str(), b.label.c_str()) < 0;
+                        });
+                    for (auto& entry : devices) entries.push_back(std::move(entry));
+                }
+            }
+        }
+    }
+    if (SUCCEEDED(coHr)) CoUninitialize();
+    return entries;
+}
+
+bool SameOutputDeviceList(const std::vector<OutputDeviceEntry>& a,
+                          const std::vector<OutputDeviceEntry>& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t index = 0; index < a.size(); ++index) {
+        if (a[index].id != b[index].id || a[index].label != b[index].label) return false;
+    }
+    return true;
+}
+
+void PopulateOutputDeviceCombo(const Controls::ComboBox& combo,
+                               const std::wstring& selectedId,
+                               bool forceEnum) {
+    if (!combo) return;
+    struct SuppressGuard final {
+        SuppressGuard() { g_suppressEndpointCombo.store(true); }
+        ~SuppressGuard() { g_suppressEndpointCombo.store(false); }
+    } guard;
+
+    std::vector<OutputDeviceEntry> entries =
+        (forceEnum || g_outputDeviceItems.empty())
+            ? EnumerateOutputDevices()
+            : g_outputDeviceItems;
+
+    auto findIndex = [&](const std::wstring& target) -> std::int32_t {
+        for (std::size_t index = 0; index < entries.size(); ++index) {
+            if (entries[index].id == target) return static_cast<std::int32_t>(index);
+        }
+        return -1;
+    };
+
+    std::int32_t selectedIndex = findIndex(selectedId);
+    if (selectedIndex < 0 && !selectedId.empty()) {
+        entries.push_back({selectedId,
+            Localized(L"已保存设备（当前不可用）", L"Saved device (unavailable)")});
+        selectedIndex = static_cast<std::int32_t>(entries.size() - 1);
+    }
+    if (selectedIndex < 0) selectedIndex = 0;
+
+    auto items = combo.Items();
+    const bool listChanged = !SameOutputDeviceList(entries, g_outputDeviceItems) ||
+                             items.Size() != entries.size();
+    if (listChanged) {
+        g_outputDeviceItems = std::move(entries);
+        items.Clear();
+        for (const auto& entry : g_outputDeviceItems) {
+            items.Append(box_value(winrt::hstring(entry.label)));
+        }
+    }
+    if (combo.SelectedIndex() != selectedIndex) {
+        combo.SelectedIndex(selectedIndex);
+    }
+    g_displayedOutputDeviceId = selectedId;
+}
+
+void ApplyOutputDeviceStatus(const Controls::ComboBox& combo,
+                             const Controls::TextBlock& statusText) {
+    if (!combo) return;
+    std::wstring preferred;
+    bool saving{};
+    HRESULT ack{S_OK};
+    ULONGLONG deadline{};
+    {
+        std::lock_guard lock(g_statusMutex);
+        preferred = g_preferredEndpoint;
+        saving = g_preferredEndpointSaving;
+        ack = g_preferredEndpointAck;
+        deadline = g_preferredEndpointDeadlineTick;
+    }
+    if (saving) {
+        if (ack == E_PENDING && g_connected.load() && GetTickCount64() < deadline) {
+            combo.IsEnabled(false);
+            if (statusText) {
+                statusText.Text(Localized(L"正在保存…", L"Saving…"));
+                statusText.Visibility(Xaml::Visibility::Visible);
+            }
+            return;
+        }
+        {
+            std::lock_guard lock(g_statusMutex);
+            if (g_preferredEndpointSaving && g_preferredEndpointDeadlineTick == deadline) {
+                g_preferredEndpointSaving = false;
+                g_preferredEndpointDeadlineTick = 0;
+            }
+        }
+        combo.IsEnabled(true);
+        if (statusText) {
+            statusText.Text(OutputDeviceStatusText(ack));
+            statusText.Visibility(Xaml::Visibility::Visible);
+        }
+        PopulateOutputDeviceCombo(combo, preferred, false);
+        return;
+    }
+    combo.IsEnabled(true);
+    if (!combo.IsDropDownOpen() &&
+        (g_outputDeviceItems.empty() || g_displayedOutputDeviceId != preferred ||
+         combo.Items().Size() != g_outputDeviceItems.size())) {
+        PopulateOutputDeviceCombo(combo, preferred, g_outputDeviceItems.empty());
+    }
+}
+
 void ApplyHardwareBufferStatus(const Controls::TextBox& input) {
     if (!input) return;
     const bool empty = input.Text().empty();
@@ -1260,7 +1450,8 @@ void RefreshUiWindow(const std::shared_ptr<UiWindowContext>& context) {
                         if (g_settingsWindow.get() == live->window.get()) {
                             if (g_statusRefreshTimer) g_statusRefreshTimer.Stop();
                             g_statusRefreshTimer = nullptr;
-                            g_toggle = {}; g_hardwareBufferBox = {};
+                            g_toggle = {}; g_outputDeviceCombo = {}; g_outputDeviceStatus = {};
+                            g_hardwareBufferBox = {};
                             g_resamplingToggle = {}; g_outputFormatCard = {};
                             g_dispatcher = nullptr;
                             g_settingsWindow = {};
@@ -1285,7 +1476,8 @@ void RefreshUiWindow(const std::shared_ptr<UiWindowContext>& context) {
                 oldDispatcher = g_dispatcher;
                 oldTimer = g_statusRefreshTimer;
                 g_statusRefreshTimer = nullptr;
-                g_toggle = {}; g_hardwareBufferBox = {};
+                g_toggle = {}; g_outputDeviceCombo = {}; g_outputDeviceStatus = {};
+                g_hardwareBufferBox = {};
                 g_resamplingToggle = {}; g_outputFormatCard = {};
                 g_dispatcher = context->dispatcher;
             }
@@ -1429,6 +1621,8 @@ void RememberToggle(const Controls::ToggleSwitch& toggle) {
             // the host's dispatcher.
             try {
                 winrt::weak_ref<Controls::ToggleSwitch> target;
+                winrt::weak_ref<Controls::ComboBox> outputDeviceCombo;
+                winrt::weak_ref<Controls::TextBlock> outputDeviceStatus;
                 winrt::weak_ref<Controls::TextBox> hardwareBuffer;
                 winrt::weak_ref<Controls::ToggleSwitch> resampling;
                 winrt::weak_ref<Controls::Border> outputFormat;
@@ -1436,11 +1630,15 @@ void RememberToggle(const Controls::ToggleSwitch& toggle) {
                     std::lock_guard targetLock(g_uiTargetMutex);
                     if (!g_dispatcher || !g_dispatcher.HasThreadAccess()) return;
                     target = g_toggle;
+                    outputDeviceCombo = g_outputDeviceCombo;
+                    outputDeviceStatus = g_outputDeviceStatus;
                     hardwareBuffer = g_hardwareBufferBox;
                     resampling = g_resamplingToggle;
                     outputFormat = g_outputFormatCard;
                 }
                 if (auto control = target.get()) ApplyStatus(control);
+                if (auto combo = outputDeviceCombo.get())
+                    ApplyOutputDeviceStatus(combo, outputDeviceStatus.get());
                 if (auto input = hardwareBuffer.get()) ApplyHardwareBufferStatus(input);
                 RefreshOutputOverrides();
                 if (auto control = resampling.get()) ApplyResamplingStatus(control);
@@ -1451,17 +1649,27 @@ void RememberToggle(const Controls::ToggleSwitch& toggle) {
                 // toggles ignored until the next successful tick.
                 g_suppressToggle.store(false);
                 g_suppressResamplingToggle.store(false);
+                g_suppressEndpointCombo.store(false);
                 Log(L"status refresh tick failed hresult=" +
                     std::to_wstring(static_cast<std::uint32_t>(error.code())));
             } catch (...) {
                 g_suppressToggle.store(false);
                 g_suppressResamplingToggle.store(false);
+                g_suppressEndpointCombo.store(false);
                 Log(L"status refresh tick failed with a non-WinRT exception");
             }
         });
         g_statusRefreshTimer.Start();
         Log(L"UI status refresh timer started intervalMs=250");
     }
+}
+
+void RememberOutputDeviceControls(const Controls::ComboBox& combo,
+                                  const Controls::TextBlock& statusText) {
+    std::lock_guard lock(g_uiTargetMutex);
+    g_outputDeviceCombo = make_weak(combo);
+    g_outputDeviceStatus = statusText ? make_weak(statusText)
+                                      : winrt::weak_ref<Controls::TextBlock>{};
 }
 
 void RememberHardwareBufferBox(const Controls::TextBox& input) {
@@ -1484,6 +1692,8 @@ void RememberOutputFormatCard(const Controls::Border& card) {
 
 void ScheduleStatusRefresh() {
     winrt::weak_ref<Controls::ToggleSwitch> toggle;
+    winrt::weak_ref<Controls::ComboBox> outputDeviceCombo;
+    winrt::weak_ref<Controls::TextBlock> outputDeviceStatus;
     winrt::weak_ref<Controls::TextBox> hardwareBuffer;
     winrt::weak_ref<Controls::ToggleSwitch> resampling;
     winrt::weak_ref<Controls::Border> outputFormat;
@@ -1491,26 +1701,33 @@ void ScheduleStatusRefresh() {
     {
         std::lock_guard lock(g_uiTargetMutex);
         toggle = g_toggle;
+        outputDeviceCombo = g_outputDeviceCombo;
+        outputDeviceStatus = g_outputDeviceStatus;
         hardwareBuffer = g_hardwareBufferBox;
         resampling = g_resamplingToggle;
         outputFormat = g_outputFormatCard;
         dispatcher = g_dispatcher;
     }
     if (dispatcher) {
-        dispatcher.TryEnqueue([toggle, hardwareBuffer, resampling, outputFormat] {
+        dispatcher.TryEnqueue([toggle, outputDeviceCombo, outputDeviceStatus,
+                               hardwareBuffer, resampling, outputFormat] {
             try {
                 if (auto control = toggle.get()) ApplyStatus(control);
+                if (auto combo = outputDeviceCombo.get())
+                    ApplyOutputDeviceStatus(combo, outputDeviceStatus.get());
                 if (auto input = hardwareBuffer.get()) ApplyHardwareBufferStatus(input);
                 if (auto control = resampling.get()) ApplyResamplingStatus(control);
                 if (auto card = outputFormat.get()) ApplyOutputFormatStatus(card);
             } catch (const winrt::hresult_error& error) {
                 g_suppressToggle.store(false);
                 g_suppressResamplingToggle.store(false);
+                g_suppressEndpointCombo.store(false);
                 Log(L"scheduled status refresh failed hresult=" +
                     std::to_wstring(static_cast<std::uint32_t>(error.code())));
             } catch (...) {
                 g_suppressToggle.store(false);
                 g_suppressResamplingToggle.store(false);
+                g_suppressEndpointCombo.store(false);
                 Log(L"scheduled status refresh failed with a non-WinRT exception");
             }
         });
@@ -1915,6 +2132,131 @@ std::pair<Controls::Border, Controls::ToggleSwitch> CreateResamplingCard(
     return {resamplingCard, resamplingToggle};
 }
 
+std::tuple<Controls::Border, Controls::ComboBox, Controls::TextBlock> CreateOutputDeviceCard(
+    const Controls::Border& card, const std::vector<Controls::TextBlock>& nativeText) {
+    Controls::TextBlock title;
+    title.Text(Localized(L"输出设备", L"Output device"));
+    title.TextWrapping(Xaml::TextWrapping::Wrap);
+    Controls::TextBlock description;
+    description.Text(Localized(
+        L"仅将 Apple Music 独占输出路由到所选设备，不影响系统其他应用的声音。下次打开歌曲时生效。",
+        L"Route Apple Music exclusive output to the selected device without changing other apps. Applies when the next song opens."));
+    description.TextWrapping(Xaml::TextWrapping::Wrap);
+    Controls::TextBlock statusText;
+    statusText.Name(L"AMExclusiveOutputDeviceStatus");
+    statusText.TextWrapping(Xaml::TextWrapping::Wrap);
+    statusText.Visibility(Xaml::Visibility::Collapsed);
+    if (!nativeText.empty()) title.Style(nativeText[0].Style());
+    if (nativeText.size() > 1) description.Style(nativeText[1].Style());
+    if (nativeText.size() > 1) statusText.Style(nativeText[1].Style());
+
+    Controls::StackPanel labels;
+    labels.VerticalAlignment(Xaml::VerticalAlignment::Center);
+    labels.Margin(Xaml::Thickness{0, 0, 16, 0});
+    labels.Children().Append(title);
+    labels.Children().Append(description);
+    labels.Children().Append(statusText);
+
+    Controls::ComboBox combo;
+    combo.Name(L"AMExclusiveOutputDeviceCombo");
+    combo.MinWidth(220.0);
+    combo.MaxWidth(300.0);
+    combo.VerticalAlignment(Xaml::VerticalAlignment::Center);
+    Automation::AutomationProperties::SetName(combo, title.Text());
+    Automation::AutomationProperties::SetHelpText(combo, description.Text());
+
+    combo.DropDownOpened([](auto&& sender, auto&&) {
+        try {
+            auto control = sender.template as<Controls::ComboBox>();
+            std::wstring preferred;
+            {
+                std::lock_guard lock(g_statusMutex);
+                preferred = g_preferredEndpoint;
+            }
+            PopulateOutputDeviceCombo(control, preferred, true);
+        } catch (const winrt::hresult_error& error) {
+            Log(L"output device dropdown refresh failed hresult=" +
+                std::to_wstring(static_cast<std::uint32_t>(error.code())));
+        } catch (...) {
+            Log(L"output device dropdown refresh failed with a non-WinRT exception");
+        }
+    });
+
+    combo.SelectionChanged([weakStatus = make_weak(statusText)](auto&& sender, auto&&) {
+        try {
+            if (g_suppressEndpointCombo.load()) return;
+            auto control = sender.template as<Controls::ComboBox>();
+            const auto selectedIndex = control.SelectedIndex();
+            if (selectedIndex < 0 ||
+                static_cast<std::size_t>(selectedIndex) >= g_outputDeviceItems.size()) {
+                return;
+            }
+            const auto chosenId = g_outputDeviceItems[static_cast<std::size_t>(selectedIndex)].id;
+            std::wstring currentPreferred;
+            bool alreadySaving{};
+            {
+                std::lock_guard lock(g_statusMutex);
+                currentPreferred = g_preferredEndpoint;
+                alreadySaving = g_preferredEndpointSaving;
+            }
+            if (alreadySaving || chosenId == currentPreferred) return;
+
+            auto statusLabel = weakStatus.get();
+            auto message = NewMessage(MessageType::SetPreferredEndpoint, Role::Ui);
+            message.uiPid = GetCurrentProcessId();
+            wcsncpy_s(message.endpointId, chosenId.c_str(), _TRUNCATE);
+            {
+                std::lock_guard lock(g_statusMutex);
+                g_preferredEndpointRequestId = message.requestId;
+                g_preferredEndpointAck = E_PENDING;
+                g_preferredEndpointDeadlineTick = GetTickCount64() + 5000;
+                g_preferredEndpointSaving = true;
+            }
+            if (!TrySendConnectedMessage(message)) {
+                {
+                    std::lock_guard lock(g_statusMutex);
+                    g_preferredEndpointSaving = false;
+                    g_preferredEndpointDeadlineTick = 0;
+                    g_preferredEndpointAck = E_FAIL;
+                }
+                if (statusLabel) {
+                    statusLabel.Text(Localized(L"未连接到独占音频组件，请重试。",
+                                               L"Audio service disconnected. Please try again."));
+                    statusLabel.Visibility(Xaml::Visibility::Visible);
+                }
+                PopulateOutputDeviceCombo(control, currentPreferred, false);
+                return;
+            }
+            g_displayedOutputDeviceId = chosenId;
+            control.IsEnabled(false);
+            if (statusLabel) {
+                statusLabel.Text(Localized(L"正在保存…", L"Saving…"));
+                statusLabel.Visibility(Xaml::Visibility::Visible);
+            }
+            Log(L"output device change queued id=" +
+                (chosenId.empty() ? std::wstring(L"<default>") : chosenId));
+        } catch (const winrt::hresult_error& error) {
+            Log(L"output device selection failed hresult=" +
+                std::to_wstring(static_cast<std::uint32_t>(error.code())));
+        } catch (...) {
+            Log(L"output device selection failed with a non-WinRT exception");
+        }
+    });
+
+    Controls::ColumnDefinition labelColumn;
+    labelColumn.Width(Xaml::GridLength{1.0, Xaml::GridUnitType::Star});
+    Controls::ColumnDefinition controlColumn;
+    controlColumn.Width(Xaml::GridLength{1.0, Xaml::GridUnitType::Auto});
+    Controls::Grid content;
+    content.ColumnDefinitions().Append(labelColumn);
+    content.ColumnDefinitions().Append(controlColumn);
+    content.Children().Append(labels);
+    Controls::Grid::SetColumn(combo, 1);
+    content.Children().Append(combo);
+    auto deviceCard = CreateSettingsCard(card, L"AMExclusiveOutputDeviceCard", content);
+    return {deviceCard, combo, statusText};
+}
+
 Controls::Border CreateOutputFormatCard(
     const Controls::Border& card, const std::vector<Controls::TextBlock>& nativeText) {
     Controls::TextBlock formatTitle;
@@ -1946,6 +2288,14 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
                 ApplyStatus(toggle);
                 ++complete;
             }
+            if (auto combo = FindByName(page, L"AMExclusiveOutputDeviceCombo")
+                                 .try_as<Controls::ComboBox>()) {
+                auto status = FindByName(page, L"AMExclusiveOutputDeviceStatus")
+                                  .try_as<Controls::TextBlock>();
+                RememberOutputDeviceControls(combo, status);
+                ApplyOutputDeviceStatus(combo, status);
+                ++complete;
+            }
             if (auto input = FindByName(page, L"AMExclusiveHardwareBufferInput")
                                  .try_as<Controls::TextBox>()) {
                 RememberHardwareBufferBox(input);
@@ -1964,7 +2314,7 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
                 ApplyOutputFormatStatus(formatCard);
                 ++complete;
             }
-            return complete == 4;
+            return complete == 5;
         }
 
         Controls::StackPanel target{nullptr};
@@ -2256,6 +2606,8 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
             }
         });
 
+        auto [outputDeviceCard, outputDeviceCombo, outputDeviceStatus] =
+            CreateOutputDeviceCard(card, nativeText);
         auto bufferCard = CreateInputCard(card, L"AMExclusiveHardwareBufferCard",
                                           bufferLabels, bufferInput, bufferApply);
         auto override16 = CreateOutputOverrideCard(card, nativeText, 16);
@@ -2264,7 +2616,7 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
         auto formatCard = CreateOutputFormatCard(card, nativeText);
         // Construct all cards before publishing any. If an append fails, only
         // remove this batch, so the next readiness callback can retry cleanly.
-        const Xaml::UIElement cards[]{card, bufferCard, override16, override24, resamplingCard, formatCard};
+        const Xaml::UIElement cards[]{card, outputDeviceCard, bufferCard, override16, override24, resamplingCard, formatCard};
         auto children = target.Children();
         try {
             for (const auto& item : cards) children.Append(item);
@@ -2277,13 +2629,18 @@ bool AttachOrRefreshToggle(const Xaml::DependencyObject& page) {
         }
 
         RememberToggle(toggle);
+        RememberOutputDeviceControls(outputDeviceCombo, outputDeviceStatus);
         RememberHardwareBufferBox(bufferInput);
         RememberResamplingToggle(resamplingToggle);
         RememberOutputFormatCard(formatCard);
+        g_outputDeviceItems.clear();
+        g_displayedOutputDeviceId.clear();
         ApplyStatus(toggle);
+        ApplyOutputDeviceStatus(outputDeviceCombo, outputDeviceStatus);
         ApplyHardwareBufferStatus(bufferInput);
         ApplyResamplingStatus(resamplingToggle);
         Log(L"Exclusive mode settings card attached to PlaybackSettingsPage");
+        Log(L"Output device settings card attached to PlaybackSettingsPage");
         Log(L"Hardware buffer settings card attached to PlaybackSettingsPage");
         Log(L"Output depth override cards attached to PlaybackSettingsPage");
         Log(L"Resampling settings card attached to PlaybackSettingsPage");
@@ -2354,6 +2711,7 @@ DWORD WINAPI PipeThread(void*) {
         // can arrive after a newer one. Broker generations only ever increase
         // within one broker lifetime; the counter resets per connection.
         std::uint64_t lastStatusGeneration = 0;
+        std::uint64_t lastPreferredEndpointGeneration = 0;
         if (const int requested = g_requestedHardwareBufferMs.load(); requested >= 0) {
             g_pendingHardwareBufferMs.store(requested);
             g_hardwareBufferAckDeadlineTick.store(0);
@@ -2469,6 +2827,27 @@ DWORD WINAPI PipeThread(void*) {
                         ack.rate = incoming.activeSampleRate;
                     }
                 }
+                continue;
+            }
+            if (incoming.type == MessageType::PreferredEndpointChanged && incoming.role == Role::Broker) {
+                const std::size_t length = wcsnlen(incoming.endpointId, kEndpointIdChars);
+                if (length >= kEndpointIdChars) continue;
+                const std::wstring endpoint(incoming.endpointId, length);
+                {
+                    std::lock_guard lock(g_statusMutex);
+                    const bool isAck = g_preferredEndpointSaving &&
+                        IsEqualGUID(g_preferredEndpointRequestId, incoming.requestId);
+                    if (SUCCEEDED(incoming.hresult) &&
+                        incoming.generation >= lastPreferredEndpointGeneration) {
+                        lastPreferredEndpointGeneration = incoming.generation;
+                        g_preferredEndpoint = endpoint;
+                        g_preferredEndpointGeneration = incoming.generation;
+                    }
+                    if (isAck) {
+                        g_preferredEndpointAck = incoming.hresult;
+                    }
+                }
+                ScheduleStatusRefresh();
                 continue;
             }
             if (incoming.type == MessageType::StatusChanged) {

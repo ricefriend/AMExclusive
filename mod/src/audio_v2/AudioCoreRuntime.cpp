@@ -214,6 +214,7 @@ void AudioCoreRuntime::SetUiEnabled(bool enabled) noexcept {
     seekFenceReleaseTick_ = 0;
     nativeInitialized_ = false;
     nativeStarted_ = false;
+    activeSinkEndpoint_.clear();
     nativeClient_.store(nullptr, std::memory_order_release);
     nativeHandoffPending_.store(false, std::memory_order_release);
     nativeGraphHandoffPending_.store(false, std::memory_order_release);
@@ -237,6 +238,16 @@ void AudioCoreRuntime::SetAllowResampling(bool enabled) noexcept {
 void AudioCoreRuntime::SetOutputOverrides(audio::OutputOverrides overrides) noexcept {
     // Like the hardware buffer setting, changes apply on the next bind.
     outputOverrides_.store(overrides, std::memory_order_release);
+}
+
+void AudioCoreRuntime::SetPreferredEndpoint(const wchar_t* endpointId) noexcept {
+    // Like the hardware buffer setting, changes apply on the next bind.
+    if (abandoned_.load(std::memory_order_acquire)) return;
+    ControlScope lock(*this);
+    try {
+        preferredEndpoint_ = endpointId ? endpointId : L"";
+    } catch (...) {
+    }
 }
 
 void AudioCoreRuntime::OnTransportPlayPause(std::uint64_t revision) noexcept {
@@ -1617,8 +1628,11 @@ void AudioCoreRuntime::Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcep
     snapshot.converter = BoundConverter();
     snapshot.outputFormat = coordinator_.OutputFormat();
     snapshot.sourceFormat = coordinator_.SourceFormat();
-    if (event == AudioCoreRuntimeEvent::Active)
-        wcsncpy_s(snapshot.endpointId, nativeEndpoint_.c_str(), _TRUNCATE);
+    if (event == AudioCoreRuntimeEvent::Active) {
+        const auto& activeEndpoint =
+            activeSinkEndpoint_.empty() ? nativeEndpoint_ : activeSinkEndpoint_;
+        wcsncpy_s(snapshot.endpointId, activeEndpoint.c_str(), _TRUNCATE);
+    }
     snapshot.resampled = coordinator_.IsResampling();
     snapshot.reducingBitDepth = coordinator_.IsReducingBitDepth();
     snapshot.sourceMappingExact = coordinator_.IsSourceMappingExact();
@@ -1837,7 +1851,9 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
             PcmEncoding::SignedInteger, true,
             static_cast<std::uint16_t>(snapshot.registration.sourceBitDepth)};
     }
-    config.sink.endpointId = nativeEndpoint_;
+    config.sink.endpointId =
+        preferredEndpoint_.empty() ? nativeEndpoint_ : preferredEndpoint_;
+    activeSinkEndpoint_ = config.sink.endpointId;
     config.sink.periodFrames = PeriodFrames(format.sampleRate);
     config.sink.alignmentRetries = 3;
     config.sink.lifecycleContext = callbacks_.context;

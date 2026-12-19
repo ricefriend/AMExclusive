@@ -91,8 +91,48 @@ bool WriteOutputOverride(std::uint16_t bits, std::uint8_t code) {
     return ReadOutputOverride(bits) == code;
 }
 
+std::wstring ReadPreferredEndpoint() {
+    wchar_t value[kEndpointIdChars]{};
+    GetPrivateProfileStringW(L"mod", L"preferred_endpoint", L"", value,
+        static_cast<DWORD>(std::size(value)), BrokerIniPath().c_str());
+    value[kEndpointIdChars - 1] = L'\0';
+    return value;
+}
+
+bool WritePreferredEndpoint(const std::wstring& endpointId) {
+    if (endpointId.size() >= kEndpointIdChars) return false;
+    const auto path = BrokerIniPath();
+    if (!WritePrivateProfileStringW(L"mod", L"preferred_endpoint",
+                                    endpointId.c_str(), path.c_str())) {
+        return false;
+    }
+    (void)WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
+    return ReadPreferredEndpoint() == endpointId;
+}
+
+HRESULT ValidatePreferredEndpoint(const std::wstring& endpointId) {
+    if (endpointId.empty()) return S_OK;
+    if (endpointId.size() >= kEndpointIdChars) return E_INVALIDARG;
+    using Microsoft::WRL::ComPtr;
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(coHr) && coHr != RPC_E_CHANGED_MODE) return coHr;
+    HRESULT hr = S_OK;
+    {
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&enumerator));
+        if (SUCCEEDED(hr)) {
+            ComPtr<IMMDevice> device;
+            hr = enumerator->GetDevice(endpointId.c_str(), &device);
+        }
+    }
+    if (SUCCEEDED(coHr)) CoUninitialize();
+    return hr;
+}
+
 // Probe without opening a second exclusive stream during playback.
-HRESULT ProbeOutputOverride(const Message& status, std::uint16_t bits, std::uint8_t code) {
+HRESULT ProbeOutputOverride(const Message& status, const std::wstring& preferredEndpoint,
+                            std::uint16_t bits, std::uint8_t code) {
     using namespace ammod::audio_v2;
     using Microsoft::WRL::ComPtr;
     ComPtr<IMMDeviceEnumerator> enumerator;
@@ -104,6 +144,9 @@ HRESULT ProbeOutputOverride(const Message& status, std::uint16_t bits, std::uint
     if (active && status.endpointId[0]) {
         if (status.endpointId[kEndpointIdChars - 1]) return E_INVALIDARG;
         hr = enumerator->GetDevice(status.endpointId, &device);
+    } else if (!preferredEndpoint.empty()) {
+        if (preferredEndpoint.size() >= kEndpointIdChars) return E_INVALIDARG;
+        hr = enumerator->GetDevice(preferredEndpoint.c_str(), &device);
     } else {
         hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
     }
@@ -146,6 +189,8 @@ std::atomic<bool> g_shutdown{};
 std::atomic<std::uint64_t> g_lastErrorDialogSignature{};
 std::vector<Client> g_clients;
 HANDLE g_authoritativeAgentPipe{INVALID_HANDLE_VALUE};
+std::wstring g_preferredEndpoint;
+std::uint64_t g_preferredEndpointGeneration{1};
 Message g_status = [] {
     auto message = NewMessage(MessageType::StatusChanged, Role::Broker);
     message.state = RuntimeState::Off;
@@ -890,15 +935,81 @@ void PublishStatus(HANDLE source) {
     Broadcast(status, source);
 }
 
+Message MakePreferredEndpointMessage(const std::wstring& endpointId,
+                                     std::uint64_t generation,
+                                     const GUID& requestId = {},
+                                     HRESULT hresult = S_OK) {
+    auto message = NewMessage(MessageType::PreferredEndpointChanged, Role::Broker);
+    message.requestId = requestId;
+    message.generation = generation;
+    message.hresult = hresult;
+    message.senderPid = GetCurrentProcessId();
+    GetSystemTimeAsFileTime(&message.timestampUtc);
+    wcsncpy_s(message.endpointId, endpointId.c_str(), _TRUNCATE);
+    return message;
+}
+
+void HandlePreferredEndpoint(const Message& incoming, HANDLE source) {
+    if (incoming.role != Role::Ui && incoming.role != Role::Controller) return;
+    std::wstring currentEndpoint;
+    std::uint64_t currentGeneration{};
+    {
+        std::lock_guard lock(g_mutex);
+        if (std::none_of(g_clients.begin(), g_clients.end(), [&](const Client& client) {
+                return client.pipe == source && client.role == incoming.role && client.pid == incoming.senderPid;
+            })) return;
+        currentEndpoint = g_preferredEndpoint;
+        currentGeneration = g_preferredEndpointGeneration;
+    }
+
+    const std::size_t length = wcsnlen(incoming.endpointId, kEndpointIdChars);
+    if (length >= kEndpointIdChars) {
+        WriteMessage(source, MakePreferredEndpointMessage(
+            currentEndpoint, currentGeneration, incoming.requestId, E_INVALIDARG));
+        return;
+    }
+    const std::wstring requested(incoming.endpointId, length);
+    HRESULT hr = ValidatePreferredEndpoint(requested);
+    if (SUCCEEDED(hr)) {
+        std::uint64_t newGeneration{};
+        {
+            std::lock_guard lock(g_mutex);
+            if (!WritePreferredEndpoint(requested)) {
+                hr = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+                currentEndpoint = g_preferredEndpoint;
+                currentGeneration = g_preferredEndpointGeneration;
+            } else {
+                g_preferredEndpoint = requested;
+                ++g_preferredEndpointGeneration;
+                newGeneration = g_preferredEndpointGeneration;
+                Log(L"preferred output endpoint persisted id=" +
+                    (requested.empty() ? std::wstring(L"<default>") : requested));
+            }
+        }
+        if (SUCCEEDED(hr)) {
+            Broadcast(MakePreferredEndpointMessage(
+                requested, newGeneration, incoming.requestId, S_OK), source);
+            return;
+        }
+    }
+    Log(L"preferred output endpoint rejected id=" +
+        (requested.empty() ? std::wstring(L"<default>") : requested) +
+        L" hr=" + std::to_wstring(static_cast<std::uint32_t>(hr)));
+    WriteMessage(source, MakePreferredEndpointMessage(
+        currentEndpoint, currentGeneration, incoming.requestId, hr));
+}
+
 void HandleOutputOverride(const Message& incoming, HANDLE source) {
     if (incoming.role != Role::Ui && incoming.role != Role::Controller) return;
     Message status{};
+    std::wstring preferredEndpoint;
     {
         std::lock_guard lock(g_mutex);
         if (std::none_of(g_clients.begin(), g_clients.end(), [&](const Client& client) {
                 return client.pipe == source && client.role == incoming.role && client.pid == incoming.senderPid;
             })) return;
         status = g_status;
+        preferredEndpoint = g_preferredEndpoint;
     }
 
     const std::uint16_t bits = incoming.type == MessageType::SetOutputOverride16 ? 16 : 24;
@@ -912,7 +1023,7 @@ void HandleOutputOverride(const Message& incoming, HANDLE source) {
         // Keep driver calls outside g_mutex. Clearing must also work offline.
         reply.hresult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (SUCCEEDED(reply.hresult)) {
-            reply.hresult = ProbeOutputOverride(status, bits, code);
+            reply.hresult = ProbeOutputOverride(status, preferredEndpoint, bits, code);
             CoUninitialize();
         }
     }
@@ -942,6 +1053,10 @@ void HandleMessage(const Message& incoming, HANDLE source) {
     if (incoming.type == MessageType::SetOutputOverride16 ||
         incoming.type == MessageType::SetOutputOverride24) {
         HandleOutputOverride(incoming, source);
+        return;
+    }
+    if (incoming.type == MessageType::SetPreferredEndpoint) {
+        HandlePreferredEndpoint(incoming, source);
         return;
     }
     if (incoming.type == MessageType::TransportIntent &&
@@ -1130,6 +1245,7 @@ void ClientThread(HANDLE pipe) {
         return;
     }
     Message initialStatus{};
+    Message initialPreferred{};
     bool publishAgentBoundary = false;
     std::vector<HANDLE> supersededAgents;
     {
@@ -1140,12 +1256,15 @@ void ClientThread(HANDLE pipe) {
         }
         g_clients.push_back({pipe, hello.role, hello.senderPid});
         initialStatus = g_status;
+        initialPreferred = MakePreferredEndpointMessage(
+            g_preferredEndpoint, g_preferredEndpointGeneration);
     }
     for (HANDLE retired : supersededAgents) DisconnectNamedPipe(retired);
     auto ack = NewMessage(MessageType::HelloAck, Role::Broker);
     ack.generation = initialStatus.generation;
     Log(L"write hello ack pid=" + std::to_wstring(hello.senderPid));
-    if (!WriteMessage(pipe, ack) || !WriteMessage(pipe, initialStatus)) {
+    if (!WriteMessage(pipe, ack) || !WriteMessage(pipe, initialStatus) ||
+        !WriteMessage(pipe, initialPreferred)) {
         RemoveClient(pipe);
         DisconnectNamedPipe(pipe);
         CloseHandle(pipe);
@@ -1190,11 +1309,14 @@ int wmain() {
     g_status.hardwareBufferMs = ReadHardwareBufferMs();
     g_status.allowResampling = ReadAllowResampling() ? 1 : 0;
     g_status.outputOverrides = {ReadOutputOverride(16), ReadOutputOverride(24)};
+    g_preferredEndpoint = ReadPreferredEndpoint();
     g_status.state = g_status.enabledIntent ? RuntimeState::WaitingForStream : RuntimeState::Off;
     Log(L"companion started pid=" + std::to_wstring(GetCurrentProcessId()) +
         L" persistedIntent=" + std::to_wstring(g_status.enabledIntent) +
         L" hardwareBufferMs=" + std::to_wstring(g_status.hardwareBufferMs) +
-        L" allowResampling=" + std::to_wstring(g_status.allowResampling));
+        L" allowResampling=" + std::to_wstring(g_status.allowResampling) +
+        L" preferredEndpoint=" +
+        (g_preferredEndpoint.empty() ? std::wstring(L"<default>") : g_preferredEndpoint));
     const auto pipeName = PipeName();
     PipeSecurity security;
     if (pipeName.empty() || !security.IsValid()) {
